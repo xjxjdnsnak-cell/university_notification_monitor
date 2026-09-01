@@ -1,0 +1,8 @@
+# 去重历史记录（运行时生成，属本机状态，勿提交）
+history.txt
+
+# Python 缓存
+__pycache__/
+
+# 虚拟环境
+.venv/

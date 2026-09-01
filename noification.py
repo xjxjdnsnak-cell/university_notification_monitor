@@ -7,18 +7,27 @@
      通过控制台打印、本地弹窗和QQ邮箱进行提醒，具备去重功能。
 
 使用前请先安装依赖：
-    pip install requests beautifulsoup4 lxml plyer
+    pip install -r requirements.txt
+    （等价于：pip install requests beautifulsoup4 lxml plyer）
+
+邮箱凭据建议通过环境变量提供（不要写进源码提交到 git）：
+    SMTP_SERVER / SMTP_PORT / SMTP_SENDER / SMTP_AUTH_CODE / SMTP_RECIPIENT
 
 作者：Li
 日期：2026
 """
 
-import requests
-import time
+import html
 import os
+import re
 import smtplib
+import ssl
+import time
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
+from urllib.parse import urlparse
+
+import requests
 from bs4 import BeautifulSoup
 
 # ============================================================================
@@ -41,20 +50,99 @@ HEADERS = {
     "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
 }
 
-# 学校官网域名（用于补全相对链接）
-BASE_URL = "webside"
+# 学校官网域名（用于补全相对链接），例如 "https://xcjwb.hfut.edu.cn"
+# 注意：留空时相对链接会被跳过并给出一次性提示，请务必配置为真实域名
+BASE_URL = ""
 
 # 监控间隔时间（秒），默认1小时
 CHECK_INTERVAL = 3600
 
+
+def _env_int(name, default):
+    """
+    读取整型环境变量，未设置或格式非法时回退到默认值。
+
+    Args:
+        name: 环境变量名
+        default: 默认值
+
+    Returns:
+        整型配置值
+    """
+    try:
+        return int(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
 # QQ邮箱配置（用于发送通知邮件）
+# 安全提示：授权码属于长期有效凭据，切勿写进源码提交到 git。
+# 推荐通过环境变量提供：SMTP_SERVER / SMTP_PORT / SMTP_SENDER / SMTP_AUTH_CODE / SMTP_RECIPIENT。
+# 下面的字典仍可直接编辑（作为环境变量未设置时的缺省值），但提交前请确认为空。
 EMAIL_CONFIG = {
-    "smtp_server": "",
-    "smtp_port": 465,
-    "sender": "",
-    "auth_code": "",
-    "recipient": "",
+    "smtp_server": os.environ.get("SMTP_SERVER", ""),
+    "smtp_port": _env_int("SMTP_PORT", 465),
+    "sender": os.environ.get("SMTP_SENDER", ""),
+    "auth_code": os.environ.get("SMTP_AUTH_CODE", ""),
+    "recipient": os.environ.get("SMTP_RECIPIENT", ""),
 }
+
+
+# ============================================================================
+# 通用安全工具函数
+# ============================================================================
+
+# 邮件头中不允许出现的控制字符（C0 控制字符 0x00-0x1F 以及 DEL 0x7F）
+_HEADER_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+# “BASE_URL 未配置”提示是否已展示过（避免刷屏）
+_base_url_warning_shown = False
+
+
+def sanitize_header_value(value):
+    """
+    去除字符串中的 C0 控制字符（含 \\r \\n），防止 SMTP 邮件头注入。
+
+    Args:
+        value: 原始字符串
+
+    Returns:
+        去除控制字符后的字符串
+    """
+    if not isinstance(value, str):
+        value = "" if value is None else str(value)
+    return _HEADER_CONTROL_CHARS_RE.sub("", value)
+
+
+def is_safe_http_url(url):
+    """
+    校验 URL 是否为可安全使用的 http/https 绝对链接。
+
+    Args:
+        url: 待校验的 URL 字符串
+
+    Returns:
+        合法返回 True；空值、非 http/https 协议（如 javascript:）、
+        缺少主机名等一律返回 False
+    """
+    if not url or not isinstance(url, str):
+        return False
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+
+
+def warn_missing_base_url_once():
+    """
+    当出现相对链接但 BASE_URL 未配置时，只提示一次用户去配置 BASE_URL。
+    """
+    global _base_url_warning_shown
+    if not _base_url_warning_shown:
+        _base_url_warning_shown = True
+        print("[警告] 检测到相对链接，但 BASE_URL 未配置，相关通知将被跳过。")
+        print("       请在脚本顶部把 BASE_URL 配置为官网域名（如 https://xcjwb.hfut.edu.cn）。")
 
 
 # ============================================================================
@@ -159,9 +247,19 @@ def parse_and_filter(html):
         if not link:
             continue
         
-        # 链接补全：检查是否以http开头，若不是则拼接域名
-        if not link.startswith('http'):
+        # 链接补全：相对链接拼接 BASE_URL 域名；
+        # 带伪协议的链接（如 javascript:）不拼接，交由下方合法性校验拦截
+        parsed_link = urlparse(link)
+        if not parsed_link.scheme and not parsed_link.netloc:
+            if not BASE_URL:
+                warn_missing_base_url_once()
+                continue
             link = BASE_URL.rstrip('/') + '/' + link.lstrip('/')
+
+        # 最终 URL 合法性校验：仅接受 http/https 绝对链接，非法则跳过
+        if not is_safe_http_url(link):
+            print(f"[警告] 跳过非法链接（仅支持 http/https）: {link}")
+            continue
         
         # 关键词过滤：检查标题是否包含任一关键词
         for keyword in KEYWORDS:
@@ -212,20 +310,26 @@ def check_and_notify(title, link):
         link: 通知链接
     
     Returns:
-        True表示是新通知并已推送，False表示是重复通知
+        True表示是新通知并已推送，False表示是重复通知、非法链接，
+        或读取历史记录失败（fail-closed，本轮直接跳过）
     """
+    # URL 合法性校验：非法链接不请求详情页、也不作为去重键写入历史
+    if not is_safe_http_url(link):
+        print(f"[警告] 链接非法，跳过该通知: {link}")
+        return False
+
     # 确保历史记录文件存在
     if not os.path.exists(HISTORY_FILE):
         with open(HISTORY_FILE, 'w', encoding='utf-8') as f:
             pass
-    
-    # 读取历史记录
-    sent_links = []
+
+    # 读取历史记录（fail-closed：读取失败时中止本轮，避免把历史当作新通知全量重发）
     try:
         with open(HISTORY_FILE, 'r', encoding='utf-8') as f:
             sent_links = [line.strip() for line in f if line.strip()]
     except IOError as e:
-        print(f"[警告] 读取历史记录失败: {e}")
+        print(f"[错误] 读取历史记录失败，本轮跳过该通知（fail-closed）: {e}")
+        return False
     
     # 去重检查
     if link in sent_links:
@@ -247,10 +351,55 @@ def check_and_notify(title, link):
     return True
 
 
+def build_email_message(title, content, link):
+    """
+    构建通知邮件的 MIME 消息（Subject 与正文均做注入防护）
+
+    Args:
+        title: 通知标题（去除控制字符进 Subject；HTML 转义进正文）
+        content: 通知正文内容（HTML 转义后进正文）
+        link: 通知链接（仅 http/https 渲染为 <a>，否则降级为纯文本）
+
+    Returns:
+        构建好的 MIMEMultipart 邮件对象
+    """
+    msg = MIMEMultipart('alternative')
+    # 邮件头注入防护：Subject 中的 \r \n 等控制字符会导致伪造邮件头
+    msg['Subject'] = f"【通知】{sanitize_header_value(title)}"
+    msg['From'] = EMAIL_CONFIG["sender"]
+    msg['To'] = EMAIL_CONFIG["recipient"]
+
+    # HTML 注入防护：标题/正文均来自被监控网页，必须转义后再进入邮件 HTML
+    safe_title = html.escape(title if isinstance(title, str) else str(title))
+    safe_content = html.escape(content) if content else '无法获取正文内容'
+
+    # 链接 scheme 白名单：非 http/https 不生成 <a>，降级为纯文本展示
+    if is_safe_http_url(link):
+        safe_link = html.escape(link, quote=True)
+        link_html = f'<p><a href="{safe_link}">查看原文链接</a></p>'
+    else:
+        link_html = f'<p>原文链接: {html.escape(link if isinstance(link, str) else "")}</p>'
+
+    # 构建邮件正文
+    html_content = f"""
+    <html>
+    <body>
+        <h2>{safe_title}</h2>
+        {link_html}
+        <hr/>
+        <pre>{safe_content}</pre>
+    </body>
+    </html>
+    """
+
+    msg.attach(MIMEText(html_content, 'html', 'utf-8'))
+    return msg
+
+
 def send_email(title, content, link):
     """
     通过QQ邮箱发送通知邮件
-    
+
     Args:
         title: 通知标题
         content: 通知正文内容
@@ -259,36 +408,31 @@ def send_email(title, content, link):
     if not EMAIL_CONFIG["sender"] or EMAIL_CONFIG["sender"] == "your_qq_number@qq.com":
         print("[提示] 未配置QQ邮箱，跳过邮件发送")
         return
-    
+
+    msg = build_email_message(title, content, link)
+
     try:
-        msg = MIMEMultipart('alternative')
-        msg['Subject'] = f"【通知】{title}"
-        msg['From'] = EMAIL_CONFIG["sender"]
-        msg['To'] = EMAIL_CONFIG["recipient"]
-        
-        # 构建邮件正文
-        html_content = f"""
-        <html>
-        <body>
-            <h2>{title}</h2>
-            <p><a href="{link}">查看原文链接</a></p>
-            <hr/>
-            <pre>{content if content else '无法获取正文内容'}</pre>
-        </body>
-        </html>
-        """
-        
-        msg.attach(MIMEText(html_content, 'html', 'utf-8'))
-        
-        # 发送邮件（使用port 587 + STARTTLS）
-        server = smtplib.SMTP(EMAIL_CONFIG["smtp_server"], 587, timeout=10)
-        server.starttls()
-        server.login(EMAIL_CONFIG["sender"], EMAIL_CONFIG["auth_code"])
-        server.sendmail(EMAIL_CONFIG["sender"], EMAIL_CONFIG["recipient"], msg.as_string())
-        server.quit()
-        
+        # 发送邮件：465 端口使用 SMTP_SSL；其他端口先连接再 STARTTLS。
+        # 两种方式均传入 ssl.create_default_context() 以校验服务器证书，
+        # 防止授权码与邮件内容被中间人截获。
+        port = int(EMAIL_CONFIG.get("smtp_port", 465))
+        context = ssl.create_default_context()
+        if port == 465:
+            with smtplib.SMTP_SSL(EMAIL_CONFIG["smtp_server"], port,
+                                  context=context, timeout=10) as server:
+                server.login(EMAIL_CONFIG["sender"], EMAIL_CONFIG["auth_code"])
+                server.sendmail(EMAIL_CONFIG["sender"],
+                                EMAIL_CONFIG["recipient"], msg.as_string())
+        else:
+            with smtplib.SMTP(EMAIL_CONFIG["smtp_server"], port,
+                              timeout=10) as server:
+                server.starttls(context=context)
+                server.login(EMAIL_CONFIG["sender"], EMAIL_CONFIG["auth_code"])
+                server.sendmail(EMAIL_CONFIG["sender"],
+                                EMAIL_CONFIG["recipient"], msg.as_string())
+
         print(f"[邮件] 已发送至 {EMAIL_CONFIG['recipient']}")
-        
+
     except Exception as e:
         print(f"[错误] 邮件发送失败: {e}")
 
