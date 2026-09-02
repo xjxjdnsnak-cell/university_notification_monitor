@@ -57,6 +57,10 @@ BASE_URL = ""
 # 监控间隔时间（秒），默认1小时
 CHECK_INTERVAL = 3600
 
+# 单轮检查最多发送的邮件数（防止通知风暴触发邮箱频控/垃圾邮件判定；
+# 超出部分本轮不发送、不写历史，留待下一轮自动重试）
+MAX_EMAILS_PER_ROUND = 10
+
 
 def _env_int(name, default):
     """
@@ -274,6 +278,21 @@ def parse_and_filter(html):
 # 去重与推送模块
 # ============================================================================
 
+# 缓存的 SMTP 连接（同一轮通知内复用；轮末由 close_smtp_connection() 关闭）
+_smtp_connection = None
+
+# 本轮已成功发送的邮件数（用于单轮发送上限 MAX_EMAILS_PER_ROUND）
+_round_sent_count = 0
+
+
+def _begin_round():
+    """
+    一轮检查开始：复位本轮已发送邮件计数（配合 MAX_EMAILS_PER_ROUND 使用）。
+    """
+    global _round_sent_count
+    _round_sent_count = 0
+
+
 def send_all_history():
     """
     一键发送所有历史通知（忽略去重限制）
@@ -292,11 +311,15 @@ def send_all_history():
     
     print(f"找到 {len(notifications)} 条通知，开始发送...")
     
-    for i, (title, link) in enumerate(notifications, 1):
-        content = get_notification_content(link)
-        send_email(title, content, link)
-        print(f"  [{i}/{len(notifications)}] 已发送: {title}")
-        time.sleep(0.5)  # 避免请求过快
+    try:
+        for i, (title, link) in enumerate(notifications, 1):
+            content = get_notification_content(link)
+            send_email(title, content, link)
+            print(f"  [{i}/{len(notifications)}] 已发送: {title}")
+            time.sleep(0.5)  # 避免请求过快
+    finally:
+        # 批量发送结束：关闭复用的 SMTP 连接（异常路径也保证关闭）
+        close_smtp_connection()
     
     print("全部发送完成")
 
@@ -310,9 +333,12 @@ def check_and_notify(title, link):
         link: 通知链接
     
     Returns:
-        True表示是新通知并已推送，False表示是重复通知、非法链接，
-        或读取历史记录失败（fail-closed，本轮直接跳过）
+        True表示是新通知且已成功推送（此时才写入历史记录）；False表示是
+        重复通知、非法链接、读取历史记录失败（fail-closed）、达到单轮发送
+        上限被截断，或发送失败（不写历史，留待下轮重试）
     """
+    global _round_sent_count
+
     # URL 合法性校验：非法链接不请求详情页、也不作为去重键写入历史
     if not is_safe_http_url(link):
         print(f"[警告] 链接非法，跳过该通知: {link}")
@@ -335,11 +361,21 @@ def check_and_notify(title, link):
     if link in sent_links:
         return False
     
+    # 单轮发送上限：达到上限后本轮不再发送，也不写历史（下轮自动重试），
+    # 避免通知风暴触发邮箱频控
+    if _round_sent_count >= MAX_EMAILS_PER_ROUND:
+        print(f"[提示] 已达单轮发送上限（{MAX_EMAILS_PER_ROUND} 条），本轮跳过: {title}（下轮自动重试）")
+        return False
+    
     # 获取通知正文内容
     content = get_notification_content(link)
     
-    # 发现新通知，发送通知
-    send_notification(title, link, content)
+    # 发现新通知，发送通知；仅发送成功才写入历史（失败留待下轮重试）
+    if not send_notification(title, link, content):
+        return False
+    
+    # 发送成功：计入本轮已发送数
+    _round_sent_count += 1
     
     # 保存新链接到历史记录
     try:
@@ -396,58 +432,118 @@ def build_email_message(title, content, link):
     return msg
 
 
+def _connect_smtp():
+    """
+    新建 SMTP 连接并完成 TLS 握手与登录。
+
+    Returns:
+        已登录、可直接 sendmail 的 SMTP 连接对象
+    """
+    # 465 端口使用 SMTP_SSL；其他端口先连接再 STARTTLS。
+    # 两种方式均传入 ssl.create_default_context() 以校验服务器证书，
+    # 防止授权码与邮件内容被中间人截获。
+    port = int(EMAIL_CONFIG.get("smtp_port", 465))
+    context = ssl.create_default_context()
+    if port == 465:
+        server = smtplib.SMTP_SSL(EMAIL_CONFIG["smtp_server"], port,
+                                  context=context, timeout=10)
+    else:
+        server = smtplib.SMTP(EMAIL_CONFIG["smtp_server"], port, timeout=10)
+        server.starttls(context=context)
+    server.login(EMAIL_CONFIG["sender"], EMAIL_CONFIG["auth_code"])
+    return server
+
+
+def _get_smtp_connection():
+    """
+    获取可复用的 SMTP 连接：优先复用缓存连接（noop() 轻量探活），
+    探活失败或无缓存时新建连接并登录。
+
+    Returns:
+        已登录、可直接 sendmail 的 SMTP 连接对象
+    """
+    global _smtp_connection
+    if _smtp_connection is not None:
+        try:
+            _smtp_connection.noop()  # 轻量探活：连接已被服务器关闭时会抛异常
+            return _smtp_connection
+        except Exception:
+            # 缓存连接已失效：尽力关闭后丢弃，走重建流程
+            try:
+                _smtp_connection.close()
+            except Exception:
+                pass
+            _smtp_connection = None
+
+    server = _connect_smtp()
+    _smtp_connection = server
+    return server
+
+
+def close_smtp_connection():
+    """
+    关闭并清空缓存的 SMTP 连接（每轮通知结束时调用，异常路径下也安全）。
+    """
+    global _smtp_connection
+    if _smtp_connection is not None:
+        try:
+            _smtp_connection.quit()
+        except Exception:
+            pass
+        _smtp_connection = None
+
+
 def send_email(title, content, link):
     """
-    通过QQ邮箱发送通知邮件
+    通过QQ邮箱发送通知邮件（同一轮通知内复用 SMTP 连接，轮末统一关闭）
 
     Args:
         title: 通知标题
         content: 通知正文内容
         link: 通知链接
+
+    Returns:
+        True 表示邮件发送成功，或因未配置邮箱而按设计跳过（桌面弹窗仍会提醒）；
+        False 表示发送失败（调用方不应把该通知标记为已推送，留待下轮重试）。
     """
     if not EMAIL_CONFIG["sender"] or EMAIL_CONFIG["sender"] == "your_qq_number@qq.com":
         print("[提示] 未配置QQ邮箱，跳过邮件发送")
-        return
+        return True
 
     msg = build_email_message(title, content, link)
 
     try:
-        # 发送邮件：465 端口使用 SMTP_SSL；其他端口先连接再 STARTTLS。
-        # 两种方式均传入 ssl.create_default_context() 以校验服务器证书，
-        # 防止授权码与邮件内容被中间人截获。
-        port = int(EMAIL_CONFIG.get("smtp_port", 465))
-        context = ssl.create_default_context()
-        if port == 465:
-            with smtplib.SMTP_SSL(EMAIL_CONFIG["smtp_server"], port,
-                                  context=context, timeout=10) as server:
-                server.login(EMAIL_CONFIG["sender"], EMAIL_CONFIG["auth_code"])
-                server.sendmail(EMAIL_CONFIG["sender"],
-                                EMAIL_CONFIG["recipient"], msg.as_string())
-        else:
-            with smtplib.SMTP(EMAIL_CONFIG["smtp_server"], port,
-                              timeout=10) as server:
-                server.starttls(context=context)
-                server.login(EMAIL_CONFIG["sender"], EMAIL_CONFIG["auth_code"])
-                server.sendmail(EMAIL_CONFIG["sender"],
-                                EMAIL_CONFIG["recipient"], msg.as_string())
+        # 连接复用：优先复用本轮已建立的连接（noop() 探活），失效则自动重建；
+        # 新建连接时保持 TLS 证书校验（见 _connect_smtp）。
+        server = _get_smtp_connection()
+        server.sendmail(EMAIL_CONFIG["sender"],
+                        EMAIL_CONFIG["recipient"], msg.as_string())
 
         print(f"[邮件] 已发送至 {EMAIL_CONFIG['recipient']}")
+        return True
 
     except Exception as e:
+        # 发送失败时丢弃缓存连接（连接可能已损坏），下次发送自动重建
+        close_smtp_connection()
         print(f"[错误] 邮件发送失败: {e}")
+        return False
 
 
 def send_notification(title, link, content=None):
     """
-    发送系统通知
+    发送系统通知（QQ邮件 + 桌面弹窗）
     
     Args:
         title: 通知标题
         link: 通知链接
         content: 通知正文内容（可选）
+    
+    Returns:
+        True 表示邮件已成功发送（或未配置邮箱按设计跳过）；
+        False 表示邮件发送失败（调用方不应把该通知标记为已推送）。
     """
     # 发送QQ邮件
-    send_email(title, content, link)
+    email_sent = send_email(title, content, link)
     
     # 尝试使用plyer发送系统弹窗通知
     try:
@@ -468,6 +564,8 @@ def send_notification(title, link, content=None):
         print("=" * 60)
     except Exception as e:
         print(f"[通知] {title}")
+    
+    return email_sent
 
 
 # ============================================================================
@@ -510,27 +608,34 @@ def main():
     while True:
         print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] 正在检查通知...")
         
-        # 1. 获取网页内容
-        html = get_html(TARGET_URL)
+        # 一轮检查开始：复位本轮发送计数（单轮发送上限用）
+        _begin_round()
         
-        if html:
-            # 2. 解析并筛选通知
-            notifications = parse_and_filter(html)
+        try:
+            # 1. 获取网页内容
+            html = get_html(TARGET_URL)
             
-            if notifications:
-                new_count = 0
-                for title, link in notifications:
-                    if check_and_notify(title, link):
-                        new_count += 1
+            if html:
+                # 2. 解析并筛选通知
+                notifications = parse_and_filter(html)
                 
-                if new_count > 0:
-                    print(f"    本次发现 {new_count} 条新通知")
+                if notifications:
+                    new_count = 0
+                    for title, link in notifications:
+                        if check_and_notify(title, link):
+                            new_count += 1
+                    
+                    if new_count > 0:
+                        print(f"    本次发现 {new_count} 条新通知")
+                    else:
+                        print("    本次检查无新通知")
                 else:
-                    print("    本次检查无新通知")
+                    print("    未找到匹配关键词的通知")
             else:
-                print("    未找到匹配关键词的通知")
-        else:
-            print("    获取网页内容失败")
+                print("    获取网页内容失败")
+        finally:
+            # 一轮检查结束：关闭复用的 SMTP 连接（异常路径也保证关闭）
+            close_smtp_connection()
         
         print(f"    下次检查时间: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(time.time() + CHECK_INTERVAL))}")
         print()

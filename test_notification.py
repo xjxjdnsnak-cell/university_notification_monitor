@@ -9,7 +9,9 @@ noification.py 的单元测试（完全离线：不发起网络请求、不发�
 
 import importlib
 import os
+import ssl
 import sys
+from unittest import mock
 
 import pytest
 
@@ -50,6 +52,15 @@ def _offline_env(monkeypatch):
     })
     monkeypatch.setattr(noification, "BASE_URL", "https://xcjwb.hfut.edu.cn")
     monkeypatch.setattr(noification, "_base_url_warning_shown", False)
+    # 复位 SMTP 连接复用/单轮发送计数状态，保证用例之间互不影响
+    monkeypatch.setattr(noification, "_smtp_connection", None)
+    monkeypatch.setattr(noification, "_round_sent_count", 0)
+    # plyer 可能已安装：屏蔽桌面弹窗，保证测试全程无弹窗副作用
+    try:
+        from plyer import notification as _plyer_notification
+        monkeypatch.setattr(_plyer_notification, "notify", lambda **kwargs: None)
+    except ImportError:
+        pass
     yield
 
 
@@ -216,8 +227,12 @@ def test_check_and_notify_dedup(tmp_path, monkeypatch):
     monkeypatch.setattr(noification, "HISTORY_FILE", str(history))
     monkeypatch.setattr(noification, "get_notification_content", lambda url: "内容")
     sent = []
-    monkeypatch.setattr(noification, "send_notification",
-                        lambda t, l, c=None: sent.append((t, l)))
+
+    def _fake_send(t, l, c=None):
+        sent.append((t, l))
+        return True  # 模拟邮件发送成功（只有发送成功才会写历史）
+
+    monkeypatch.setattr(noification, "send_notification", _fake_send)
 
     link = "https://xcjwb.hfut.edu.cn/new.htm"
     assert check_and_notify("新通知2026", link) is True
@@ -261,3 +276,169 @@ def test_send_email_skips_when_unconfigured(capsys):
     # autouse fixture 已把 sender 置空 → 提前返回，绝不建立 SMTP 连接
     send_email("标题", "内容", "https://example.com/a.htm")
     assert "跳过邮件发送" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# P1：SMTP 连接复用 + 单轮发送上限（发送成功才写历史）
+# ---------------------------------------------------------------------------
+
+def _configured_email(monkeypatch, port=465):
+    """把 EMAIL_CONFIG 置为已配置状态（SMTP 连接本身由 mock 顶替，不联网）。"""
+    monkeypatch.setattr(noification, "EMAIL_CONFIG", {
+        "smtp_server": "smtp.qq.com",
+        "smtp_port": port,
+        "sender": "me@qq.com",
+        "auth_code": "secret-code",
+        "recipient": "you@qq.com",
+    })
+
+
+def _history_and_content(tmp_path, monkeypatch):
+    """隔离 HISTORY_FILE 到 tmp_path，并把详情页抓取替换为本地桩。"""
+    history = tmp_path / "history.txt"
+    monkeypatch.setattr(noification, "HISTORY_FILE", str(history))
+    monkeypatch.setattr(noification, "get_notification_content", lambda url: "内容")
+    return history
+
+
+def test_round_reuses_one_smtp_connection_and_closes_it(tmp_path, monkeypatch):
+    """(a) 同一轮 3 条通知只建立 1 条 SMTP 连接，复用发送，轮末关闭。"""
+    _configured_email(monkeypatch)
+    history = _history_and_content(tmp_path, monkeypatch)
+
+    with mock.patch("smtplib.SMTP_SSL") as smtp_ssl_cls:
+        instance = smtp_ssl_cls.return_value
+        noification._begin_round()
+
+        links = [f"https://xcjwb.hfut.edu.cn/2026/reuse{i}.htm" for i in range(3)]
+        for i, link in enumerate(links):
+            assert check_and_notify(f"2026年复用通知{i}", link) is True
+
+        # 整轮只构造一次连接、登录一次；3 次发送全部复用同一连接
+        assert smtp_ssl_cls.call_count == 1
+        assert instance.login.call_count == 1
+        assert instance.sendmail.call_count == 3
+
+        # 轮末关闭（main() 的 finally 中调用 close_smtp_connection）
+        noification.close_smtp_connection()
+        assert instance.quit.called
+
+    # 3 条通知全部写入历史
+    assert history.read_text(encoding="utf-8").splitlines() == links
+
+
+def test_main_round_closes_smtp_connection_in_finally(tmp_path, monkeypatch):
+    """(a) 走完 main() 的一轮：启动邮件+3条通知共用 1 条连接，轮末 finally 关闭。"""
+    _configured_email(monkeypatch)
+    _history_and_content(tmp_path, monkeypatch)
+
+    # 列表页夹具：3 条命中关键词的新通知
+    round_html = "<html><body>" + "".join(
+        f'<a class="articlelist1_a_title" '
+        f'href="https://xcjwb.hfut.edu.cn/2026/main{i}.htm">2026年第{i}号通知</a>'
+        for i in range(3)
+    ) + "</body></html>"
+    monkeypatch.setattr(noification, "get_html", lambda url: round_html)
+
+    # main() 是无限循环：让第一次 time.sleep 抛 KeyboardInterrupt 以退出
+    def _stop_sleep(_seconds):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(noification.time, "sleep", _stop_sleep)
+
+    with mock.patch("smtplib.SMTP_SSL") as smtp_ssl_cls:
+        instance = smtp_ssl_cls.return_value
+        with pytest.raises(KeyboardInterrupt):
+            noification.main()
+
+    # 启动邮件 + 3 条通知共 4 次发送，只建立 1 条连接；轮末 finally 关闭
+    assert smtp_ssl_cls.call_count == 1
+    assert instance.sendmail.call_count == 4
+    assert instance.quit.called
+
+
+def test_send_cap_only_marks_actually_sent_items(tmp_path, monkeypatch, capsys):
+    """(b) 上限=2 时 3 条待发只发 2 条：恰好 2 条历史，第 3 条未被标记。"""
+    _configured_email(monkeypatch)
+    monkeypatch.setattr(noification, "MAX_EMAILS_PER_ROUND", 2)
+    history = _history_and_content(tmp_path, monkeypatch)
+
+    links = [f"https://xcjwb.hfut.edu.cn/2026/cap{i}.htm" for i in range(3)]
+    with mock.patch("smtplib.SMTP_SSL") as smtp_ssl_cls:
+        instance = smtp_ssl_cls.return_value
+        noification._begin_round()
+
+        assert check_and_notify("2026年上限通知0", links[0]) is True
+        assert check_and_notify("2026年上限通知1", links[1]) is True
+        # 第 3 条被上限截断：不发送、不写历史，下轮自动重试
+        assert check_and_notify("2026年上限通知2", links[2]) is False
+
+        assert smtp_ssl_cls.call_count == 1      # 2 次发送仍复用一条连接
+        assert instance.sendmail.call_count == 2
+
+    # 恰好 2 条历史记录；截断的第 3 条没有被标记为已推送
+    written = history.read_text(encoding="utf-8").splitlines()
+    assert written == [links[0], links[1]]
+    assert links[2] not in written
+    # 截断时有清晰的日志提示
+    assert "已达单轮发送上限" in capsys.readouterr().out
+
+
+def test_dead_cached_connection_triggers_reconnect(tmp_path, monkeypatch):
+    """(c) 缓存连接失效（noop() 抛异常）→ 重建连接，发送仍然成功。"""
+    _configured_email(monkeypatch)
+    _history_and_content(tmp_path, monkeypatch)
+
+    dead = mock.MagicMock(name="dead_connection")
+    dead.noop.side_effect = Exception("connection dead")
+    monkeypatch.setattr(noification, "_smtp_connection", dead)
+
+    with mock.patch("smtplib.SMTP_SSL") as smtp_ssl_cls:
+        instance = smtp_ssl_cls.return_value
+        noification._begin_round()
+
+        assert check_and_notify("2026年重连通知", "https://xcjwb.hfut.edu.cn/dead.htm") is True
+
+    # 探活失败 → 丢弃死连接并新建（构造函数被调用 1 次），发送走新连接
+    assert smtp_ssl_cls.call_count == 1
+    dead.sendmail.assert_not_called()
+    assert instance.sendmail.call_count == 1
+    assert noification._smtp_connection is instance
+
+
+def test_failed_send_not_marked_in_history(tmp_path, monkeypatch, capsys):
+    """发送失败（sendmail 抛异常）→ 返回 False、不写历史、丢弃缓存连接。"""
+    _configured_email(monkeypatch)
+    history = _history_and_content(tmp_path, monkeypatch)
+
+    with mock.patch("smtplib.SMTP_SSL") as smtp_ssl_cls:
+        instance = smtp_ssl_cls.return_value
+        instance.sendmail.side_effect = Exception("SMTP temporary failure")
+        noification._begin_round()
+
+        assert check_and_notify("2026年失败通知", "https://xcjwb.hfut.edu.cn/fail.htm") is False
+
+    # 未标记为已推送（历史为空），下轮重试；坏连接被丢弃
+    assert history.read_text(encoding="utf-8") == ""
+    assert "邮件发送失败" in capsys.readouterr().out
+    assert noification._smtp_connection is None
+
+
+def test_both_connection_branches_keep_verified_tls_context(monkeypatch):
+    """连接复用重构后，两个端口分支仍传入校验证书的 SSL 上下文（上一提交的 S1 修复）。"""
+    # 465 分支：SMTP_SSL 必须带 context
+    _configured_email(monkeypatch, port=465)
+    with mock.patch("smtplib.SMTP_SSL") as ssl_cls:
+        assert send_email("标题", "内容", "https://example.com/a.htm") is True
+        assert ssl_cls.call_args.kwargs["context"].verify_mode == ssl.CERT_REQUIRED
+
+    noification.close_smtp_connection()  # 丢弃 465 缓存连接，避免影响下一分支
+
+    # 587 分支：先连接再 STARTTLS(context=...)
+    _configured_email(monkeypatch, port=587)
+    with mock.patch("smtplib.SMTP") as smtp_cls:
+        instance = smtp_cls.return_value
+        assert send_email("标题", "内容", "https://example.com/a.htm") is True
+        assert smtp_cls.call_args.kwargs["timeout"] == 10
+        instance.starttls.assert_called_once()
+        assert instance.starttls.call_args.kwargs["context"].verify_mode == ssl.CERT_REQUIRED
