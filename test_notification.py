@@ -14,6 +14,7 @@ import sys
 from unittest import mock
 
 import pytest
+import requests
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -21,6 +22,8 @@ import noification
 from noification import (
     build_email_message,
     check_and_notify,
+    fetch_list_page,
+    get_html,
     is_safe_http_url,
     parse_and_filter,
     sanitize_header_value,
@@ -52,9 +55,12 @@ def _offline_env(monkeypatch):
     })
     monkeypatch.setattr(noification, "BASE_URL", "https://xcjwb.hfut.edu.cn")
     monkeypatch.setattr(noification, "_base_url_warning_shown", False)
-    # 复位 SMTP 连接复用/单轮发送计数状态，保证用例之间互不影响
+    # 复位 SMTP 连接复用/单轮发送计数/历史去重缓存状态，保证用例之间互不影响
     monkeypatch.setattr(noification, "_smtp_connection", None)
     monkeypatch.setattr(noification, "_round_sent_count", 0)
+    monkeypatch.setattr(noification, "_history_links", None)
+    monkeypatch.setattr(noification, "_history_loaded", False)
+    monkeypatch.setattr(noification, "_history_line_count", 0)
     # plyer 可能已安装：屏蔽桌面弹窗，保证测试全程无弹窗副作用
     try:
         from plyer import notification as _plyer_notification
@@ -338,7 +344,7 @@ def test_main_round_closes_smtp_connection_in_finally(tmp_path, monkeypatch):
         f'href="https://xcjwb.hfut.edu.cn/2026/main{i}.htm">2026年第{i}号通知</a>'
         for i in range(3)
     ) + "</body></html>"
-    monkeypatch.setattr(noification, "get_html", lambda url: round_html)
+    monkeypatch.setattr(noification, "fetch_list_page", lambda url: (round_html, False))
 
     # main() 是无限循环：让第一次 time.sleep 抛 KeyboardInterrupt 以退出
     def _stop_sleep(_seconds):
@@ -442,3 +448,246 @@ def test_both_connection_branches_keep_verified_tls_context(monkeypatch):
         assert smtp_cls.call_args.kwargs["timeout"] == 10
         instance.starttls.assert_called_once()
         assert instance.starttls.call_args.kwargs["context"].verify_mode == ssl.CERT_REQUIRED
+
+
+# ---------------------------------------------------------------------------
+# P-2：内存去重集合（每轮加载一次）+ 历史文件超限裁剪
+# ---------------------------------------------------------------------------
+
+def _stub_content_and_send(monkeypatch, sent=None):
+    """把详情页抓取与发送替换为本地桩（发送恒成功），可选记录发送结果。"""
+    monkeypatch.setattr(noification, "get_notification_content", lambda url: "内容")
+
+    def _send(t, l, c=None):
+        if sent is not None:
+            sent.append((t, l))
+        return True
+
+    monkeypatch.setattr(noification, "send_notification", _send)
+
+
+def test_two_rounds_same_items_second_round_sends_nothing(tmp_path, monkeypatch):
+    """(a) 两轮相同条目：第一轮全发并正确写历史，第二轮全部去重零发送。"""
+    history = tmp_path / "history.txt"
+    monkeypatch.setattr(noification, "HISTORY_FILE", str(history))
+    sent = []
+    _stub_content_and_send(monkeypatch, sent)
+
+    links = [f"https://xcjwb.hfut.edu.cn/2026/round{i}.htm" for i in range(2)]
+
+    # 第一轮：2 条全部发送，历史文件按顺序写入（每行一个链接，格式不变）
+    noification._begin_round()
+    for i, link in enumerate(links):
+        assert check_and_notify(f"2026年通知{i}", link) is True
+    assert len(sent) == 2
+    assert history.read_text(encoding="utf-8").splitlines() == links
+
+    # 第二轮（相同条目）：历史已加载进内存 set，全部命中，零发送
+    noification._begin_round()
+    for i, link in enumerate(links):
+        assert check_and_notify(f"2026年通知{i}", link) is False
+    assert len(sent) == 2  # 没有新增发送
+    assert history.read_text(encoding="utf-8").splitlines() == links  # 无重复行
+
+
+def test_dedup_uses_in_memory_set_within_round(tmp_path, monkeypatch):
+    """(a) 去重使用每轮加载一次的内存 set：轮内清空历史文件不影响去重。"""
+    history = tmp_path / "history.txt"
+    monkeypatch.setattr(noification, "HISTORY_FILE", str(history))
+    _stub_content_and_send(monkeypatch)
+
+    link = "https://xcjwb.hfut.edu.cn/2026/mem.htm"
+    noification._begin_round()
+    assert check_and_notify("2026年内存去重通知", link) is True
+    assert link in history.read_text(encoding="utf-8")
+
+    # 轮内历史文件被外部清空：内存 set 仍然命中（证明未逐条重读文件）
+    history.write_text("", encoding="utf-8")
+    assert check_and_notify("2026年内存去重通知", link) is False
+    assert history.read_text(encoding="utf-8") == ""
+
+    # 下一轮重新加载（文件为空）→ 该链接再次视为新通知
+    noification._begin_round()
+    assert check_and_notify("2026年内存去重通知", link) is True
+    assert history.read_text(encoding="utf-8").splitlines() == [link]
+
+
+def test_history_file_trimmed_after_successful_write_over_cap(tmp_path, monkeypatch, capsys):
+    """(a) 超过上限时在成功写入后裁剪为最近 KEEP 行，且只记录一次日志。"""
+    monkeypatch.setattr(noification, "HISTORY_MAX_LINES", 10)
+    monkeypatch.setattr(noification, "HISTORY_KEEP_LINES", 5)
+    history = tmp_path / "history.txt"
+    old_links = [f"https://xcjwb.hfut.edu.cn/old{i}.htm" for i in range(10)]
+    history.write_text("\n".join(old_links) + "\n", encoding="utf-8")
+    monkeypatch.setattr(noification, "HISTORY_FILE", str(history))
+    _stub_content_and_send(monkeypatch)
+
+    new_link = "https://xcjwb.hfut.edu.cn/new.htm"
+    noification._begin_round()
+    assert check_and_notify("2026年裁剪通知", new_link) is True
+
+    # 追加后 11 行 > 10 → 裁剪为最近 5 行（新链接保留在最末）
+    lines = history.read_text(encoding="utf-8").splitlines()
+    assert lines == old_links[6:] + [new_link]
+    out = capsys.readouterr().out
+    assert "裁剪" in out
+    assert out.count("已超过") == 1  # 每次触发只记录一次日志
+
+
+# ---------------------------------------------------------------------------
+# P-3：编码检测（Content-Type charset → apparent_encoding → utf-8）
+# ---------------------------------------------------------------------------
+
+class _FakeResponse:
+    """模拟 requests.Response：text 按被设置的 encoding 解码 content。"""
+
+    def __init__(self, content, headers=None, apparent_encoding=None,
+                 status_code=200):
+        self.content = content
+        self.headers = headers or {}
+        self.apparent_encoding = apparent_encoding
+        self.status_code = status_code
+        self.encoding = None
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise requests.exceptions.HTTPError(f"{self.status_code} HTTP error")
+
+    @property
+    def text(self):
+        return self.content.decode(self.encoding, errors="replace")
+
+
+def test_get_html_prefers_content_type_charset_gbk_page(monkeypatch):
+    """(b) GBK 声明页面：按 Content-Type 的 charset 正确解码。"""
+    text = "关于2026年国庆节放假安排的通知"
+    fake = _FakeResponse(text.encode("gbk"),
+                         headers={"Content-Type": "text/html; charset=GBK"})
+    monkeypatch.setattr(noification.requests, "get",
+                        lambda url, headers=None, timeout=None: fake)
+    assert get_html("http://example.com/list.htm") == text
+
+
+def test_get_html_detects_gbk_via_apparent_encoding(monkeypatch):
+    """(b) 无 charset 声明的 GBK 页面：apparent_encoding 内容探测解码。"""
+    text = "关于2026年竞赛报名的通知"
+    fake = _FakeResponse(text.encode("gbk"), headers={},
+                         apparent_encoding="gbk")
+    monkeypatch.setattr(noification.requests, "get",
+                        lambda url, headers=None, timeout=None: fake)
+    assert get_html("http://example.com/list.htm") == text
+
+
+def test_get_html_uses_apparent_encoding_for_undeclared_utf8_page(monkeypatch):
+    """(b) 无 charset 声明的 UTF-8 页面：apparent_encoding 识别（修复旧启发式乱码）。"""
+    text = "生态环境系2025-2026学年评优通知"
+    fake = _FakeResponse(text.encode("utf-8"),
+                         headers={"Content-Type": "text/html"},
+                         apparent_encoding="utf-8")
+    monkeypatch.setattr(noification.requests, "get",
+                        lambda url, headers=None, timeout=None: fake)
+    assert get_html("http://example.com/list.htm") == text
+
+
+def test_get_html_falls_back_to_utf8_without_any_hints(monkeypatch):
+    """(b) 无 charset 且探测失败（apparent_encoding 为 None）时回退 utf-8。"""
+    text = "2026年春季学期注册通知"
+    fake = _FakeResponse(text.encode("utf-8"), headers={},
+                         apparent_encoding=None)
+    monkeypatch.setattr(noification.requests, "get",
+                        lambda url, headers=None, timeout=None: fake)
+    assert get_html("http://example.com/list.htm") == text
+
+
+# ---------------------------------------------------------------------------
+# P-3：条件请求（ETag/Last-Modified sidecar + 304 短路 + sidecar 容错）
+# ---------------------------------------------------------------------------
+
+def test_conditional_get_saves_validators_on_200(tmp_path, monkeypatch):
+    """(c) 200 响应把 ETag/Last-Modified 写入 sidecar，供下轮条件请求。"""
+    monkeypatch.setattr(noification, "HISTORY_FILE", str(tmp_path / "history.txt"))
+    fake = _FakeResponse(
+        "<html>2026年通知列表</html>".encode("utf-8"),
+        headers={
+            "Content-Type": "text/html; charset=utf-8",
+            "ETag": '"v1"',
+            "Last-Modified": "Wed, 02 Sep 2026 08:00:00 GMT",
+        },
+    )
+    monkeypatch.setattr(noification.requests, "get",
+                        lambda url, headers=None, timeout=None: fake)
+
+    html, not_modified = fetch_list_page("http://example.com/list.htm")
+    assert html == "<html>2026年通知列表</html>"
+    assert not_modified is False
+
+    sidecar = (tmp_path / "history.etag").read_text(encoding="utf-8")
+    assert 'ETag: "v1"' in sidecar
+    assert "Last-Modified: Wed, 02 Sep 2026 08:00:00 GMT" in sidecar
+
+
+def test_conditional_get_sends_validators_and_short_circuits_on_304(tmp_path, monkeypatch):
+    """(c) 携带上轮缓存的验证头发起请求；304 时短路返回、不返回内容。"""
+    monkeypatch.setattr(noification, "HISTORY_FILE", str(tmp_path / "history.txt"))
+    (tmp_path / "history.etag").write_text(
+        'ETag: "abc123"\nLast-Modified: Tue, 01 Sep 2026 00:00:00 GMT\n',
+        encoding="utf-8")
+
+    captured = {}
+    fake = _FakeResponse(b"", status_code=304)
+
+    def _fake_get(url, headers=None, timeout=None):
+        captured["headers"] = headers
+        return fake
+
+    monkeypatch.setattr(noification.requests, "get", _fake_get)
+
+    html, not_modified = fetch_list_page("http://example.com/list.htm")
+    assert html is None
+    assert not_modified is True
+    assert captured["headers"]["If-None-Match"] == '"abc123"'
+    assert captured["headers"]["If-Modified-Since"] == "Tue, 01 Sep 2026 00:00:00 GMT"
+
+
+def test_main_round_skips_parsing_and_sending_on_304(tmp_path, monkeypatch, capsys):
+    """(c) 整轮视角：304 时既不解析列表页，也不发送任何通知。"""
+    monkeypatch.setattr(noification, "HISTORY_FILE", str(tmp_path / "history.txt"))
+    fake = _FakeResponse(b"", status_code=304)
+    monkeypatch.setattr(noification.requests, "get",
+                        lambda url, headers=None, timeout=None: fake)
+    monkeypatch.setattr(noification, "parse_and_filter",
+                        lambda html: pytest.fail("304 时不应解析列表页"))
+    monkeypatch.setattr(noification, "send_notification",
+                        lambda t, l, c=None: pytest.fail("304 时不应发送通知"))
+
+    def _stop_sleep(_seconds):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(noification.time, "sleep", _stop_sleep)
+
+    with pytest.raises(KeyboardInterrupt):
+        noification.main()
+
+    assert "304" in capsys.readouterr().out
+
+
+def test_sidecar_corruption_and_write_failure_do_not_break_fetch(tmp_path, monkeypatch):
+    """(c) sidecar 损坏（读取）或不可写（写入）时优雅降级，抓取不受影响。"""
+    monkeypatch.setattr(noification, "HISTORY_FILE", str(tmp_path / "history.txt"))
+    # 读取路径：sidecar 含非法 UTF-8 字节 → 解析降级为空验证头，抓取正常
+    (tmp_path / "history.etag").write_bytes(b"\xff\xfe garbage \x00 bytes")
+    text = "2026年通知页面"
+    fake = _FakeResponse(text.encode("utf-8"), headers={},
+                         apparent_encoding="utf-8")
+    monkeypatch.setattr(noification.requests, "get",
+                        lambda url, headers=None, timeout=None: fake)
+    assert fetch_list_page("http://example.com/list.htm") == (text, False)
+
+    # 写入路径：sidecar 位置被目录占用 → 写入失败仅告警，本轮结果不受影响
+    (tmp_path / "history.etag").unlink()
+    (tmp_path / "history.etag").mkdir()
+    fake2 = _FakeResponse("第二次抓取2026".encode("utf-8"),
+                          headers={"ETag": '"v2"'})
+    monkeypatch.setattr(noification.requests, "get",
+                        lambda url, headers=None, timeout=None: fake2)
+    assert fetch_list_page("http://example.com/list.htm") == ("第二次抓取2026", False)

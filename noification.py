@@ -17,6 +17,7 @@
 日期：2026
 """
 
+import codecs
 import html
 import os
 import re
@@ -42,6 +43,12 @@ KEYWORDS = ['2025级', '2025-2026', '生态环境系', '2026', '报名', '四、
 
 # 历史记录文件名（用于存储已推送的通知链接，实现去重）
 HISTORY_FILE = "history.txt"
+
+# 历史文件行数上限：超过 HISTORY_MAX_LINES 行时，在下一次成功写入后只保留
+# 最近 HISTORY_KEEP_LINES 行（链接按时间追加，文件尾部即最近记录），
+# 防止历史文件无界增长拖慢加载与去重（每次触发只记录一次日志）
+HISTORY_MAX_LINES = 10000
+HISTORY_KEEP_LINES = 5000
 
 # 请求头（伪装浏览器）
 HEADERS = {
@@ -153,38 +160,216 @@ def warn_missing_base_url_once():
 # 数据抓取模块
 # ============================================================================
 
-def get_html(url):
+# Content-Type 头中的 charset 声明（如 "text/html; charset=GBK"）
+_CONTENT_TYPE_CHARSET_RE = re.compile(
+    r'charset\s*=\s*["\']?([A-Za-z0-9._\-+]+)', re.IGNORECASE)
+
+
+def _is_known_encoding(name):
     """
-    发送HTTP请求获取网页内容
-    
+    检查编码名称是否为 Python 可识别的合法 codec。
+
+    Args:
+        name: 编码名称（如 "gbk"、"utf-8"），可为 None
+
+    Returns:
+        合法返回 True；None、空串或未知名称返回 False
+    """
+    if not name:
+        return False
+    try:
+        codecs.lookup(name)
+        return True
+    except (LookupError, TypeError, ValueError):
+        return False
+
+
+def _resolve_response_encoding(response):
+    """
+    确定响应正文的解码编码，按优先级：
+    1. HTTP Content-Type 头声明的 charset（服务器声明最权威）；
+    2. apparent_encoding（对响应体做内容探测，可识别未声明编码的页面）；
+    3. 回退 utf-8。
+
+    旧实现"先把整个响应体按 GBK 试解码"的启发式已废弃：GBK 对大多数
+    字节序列合法，UTF-8 页面会"试解码成功"并产出乱码。
+
+    Args:
+        response: requests.Response（或兼容）对象
+
+    Returns:
+        编码名称字符串
+    """
+    headers = getattr(response, "headers", None) or {}
+    content_type = headers.get("Content-Type", "") or ""
+    match = _CONTENT_TYPE_CHARSET_RE.search(content_type)
+    if match and _is_known_encoding(match.group(1)):
+        return match.group(1)
+
+    apparent = getattr(response, "apparent_encoding", None)
+    if _is_known_encoding(apparent):
+        return apparent
+
+    return "utf-8"
+
+
+def _request_text(url, extra_headers=None):
+    """
+    发送 GET 请求并把响应正文按正确编码解码为文本（列表页与详情页共用）。
+
     Args:
         url: 目标网页URL
-    
+        extra_headers: 附加请求头（如条件请求 If-None-Match），可为 None
+
     Returns:
-        网页HTML内容字符串，失败返回None
+        (text, response) 元组：text 为解码后的正文，response 为原始响应
+        对象（供调用方读取状态码/响应头）；请求失败时返回 (None, None)
     """
+    headers = dict(HEADERS)
+    if extra_headers:
+        headers.update(extra_headers)
+
     try:
-        response = requests.get(url, headers=HEADERS, timeout=10)
+        response = requests.get(url, headers=headers, timeout=10)
         response.raise_for_status()
-        
-        # 自动检测编码，优先尝试GBK（多数高校官网使用）
-        encoding = 'gbk'
-        try:
-            response.content.decode('gbk')
-        except UnicodeDecodeError:
-            encoding = 'utf-8'
-        
-        response.encoding = encoding
-        return response.text
-        
+
+        # 按正确编码解码（见 _resolve_response_encoding，不再"先试 GBK"）
+        response.encoding = _resolve_response_encoding(response)
+        return response.text, response
+
     except requests.exceptions.Timeout:
         print("[错误] 请求超时，请检查网络连接或目标URL是否可访问")
     except requests.exceptions.HTTPError as e:
         print(f"[错误] HTTP错误: {e}")
     except requests.exceptions.RequestException as e:
         print(f"[错误] 网络请求失败: {e}")
-    
-    return None
+
+    return None, None
+
+
+def get_html(url):
+    """
+    发送HTTP请求获取网页内容
+
+    Args:
+        url: 目标网页URL
+
+    Returns:
+        网页HTML内容字符串，失败返回None
+    """
+    text, _response = _request_text(url)
+    return text
+
+
+def _etag_store_path():
+    """
+    条件请求验证头 sidecar 文件路径：与 history.txt 同目录同名，
+    扩展名替换为 .etag（如 history.txt → history.etag）。
+
+    Returns:
+        sidecar 文件路径字符串
+    """
+    directory = os.path.dirname(HISTORY_FILE)
+    root, _ext = os.path.splitext(os.path.basename(HISTORY_FILE))
+    name = (root or "history") + ".etag"
+    return os.path.join(directory, name) if directory else name
+
+
+def _load_conditional_headers():
+    """
+    读取上一轮列表页响应缓存的 ETag / Last-Modified（条件请求验证头）。
+
+    sidecar 文件缺失属正常情况（首次运行）；文件损坏、不可读等任何
+    异常都只降级为"不携带条件请求头"，绝不影响主流程。
+
+    Returns:
+        dict，形如 {"etag": "...", "last_modified": "..."}；
+        无可用缓存时返回空 dict
+    """
+    result = {}
+    try:
+        with open(_etag_store_path(), "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or ":" not in line:
+                    continue
+                key, _, value = line.partition(":")
+                key = key.strip().lower()
+                if key == "etag":
+                    result["etag"] = value.strip()
+                elif key == "last-modified":
+                    result["last_modified"] = value.strip()
+    except FileNotFoundError:
+        pass  # 首次运行尚无缓存，属正常情况
+    except Exception as e:
+        # 文件损坏/占用/编码异常等：优雅降级为无条件请求
+        print(f"[警告] 读取条件请求缓存失败（忽略，不影响本轮检查）: {e}")
+    return result
+
+
+def _save_conditional_headers(response):
+    """
+    保存列表页响应中的 ETag / Last-Modified 到 sidecar 文件，供下一轮
+    携带 If-None-Match / If-Modified-Since 发起条件请求。
+
+    任何写入异常都只告警，绝不影响主流程（下轮退化为无条件全量请求）。
+
+    Args:
+        response: 列表页的 requests.Response（或兼容）对象
+    """
+    try:
+        etag = response.headers.get("ETag", "") or ""
+        last_modified = response.headers.get("Last-Modified", "") or ""
+        if not etag and not last_modified:
+            return
+        lines = []
+        if etag:
+            lines.append(f"ETag: {etag}")
+        if last_modified:
+            lines.append(f"Last-Modified: {last_modified}")
+        with open(_etag_store_path(), "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+    except Exception as e:
+        print(f"[警告] 保存条件请求缓存失败（忽略，不影响本轮检查）: {e}")
+
+
+def fetch_list_page(url):
+    """
+    抓取通知列表页（支持条件请求）。
+
+    首次请求成功后把响应的 ETag / Last-Modified 缓存到 sidecar 文件
+    （history.etag）；下一轮请求自动携带 If-None-Match / If-Modified-Since，
+    服务器返回 304 时调用方可整体跳过解析，节省流量与 CPU。
+
+    sidecar 读写异常时优雅降级为无条件全量请求，不影响主循环。
+    仅列表页使用条件请求：详情页与列表页验证头互不通用，get_html
+    （详情页抓取）不携带也不缓存验证头。
+
+    Args:
+        url: 列表页URL
+
+    Returns:
+        (html, not_modified) 元组：
+        - 200：返回 (页面HTML字符串, False)，并缓存本次验证头
+        - 304：返回 (None, True)，内容未变化，本轮无需解析
+        - 请求失败：返回 (None, False)
+    """
+    cached = _load_conditional_headers()
+    extra_headers = {}
+    if cached.get("etag"):
+        extra_headers["If-None-Match"] = cached["etag"]
+    if cached.get("last_modified"):
+        extra_headers["If-Modified-Since"] = cached["last_modified"]
+
+    text, response = _request_text(url, extra_headers)
+    if text is None:
+        return None, False
+
+    if response.status_code == 304:
+        return None, True
+
+    _save_conditional_headers(response)
+    return text, False
 
 
 def get_notification_content(url):
@@ -284,13 +469,131 @@ _smtp_connection = None
 # 本轮已成功发送的邮件数（用于单轮发送上限 MAX_EMAILS_PER_ROUND）
 _round_sent_count = 0
 
+# 历史去重缓存（set）：每轮由 _begin_round() 复位，首轮去重检查时从
+# history.txt 一次性加载进内存（旧实现每条通知都全量重读文件并做 O(n)
+# 线性扫描）；None 表示本轮尚未加载或本轮加载失败（fail-closed）
+_history_links = None
+
+# 本轮是否已尝试加载历史缓存（失败后保持 True，本轮后续通知全部跳过）
+_history_loaded = False
+
+# 历史文件当前非空行数（随 _history_links 一起加载/更新，用于超限裁剪判断）
+_history_line_count = 0
+
 
 def _begin_round():
     """
-    一轮检查开始：复位本轮已发送邮件计数（配合 MAX_EMAILS_PER_ROUND 使用）。
+    一轮检查开始：复位本轮已发送邮件计数与历史去重缓存
+    （历史文件每轮重新加载一次，兼顾运行期间被外部修改的情形）。
     """
-    global _round_sent_count
+    global _round_sent_count, _history_links, _history_loaded, _history_line_count
     _round_sent_count = 0
+    _history_links = None
+    _history_loaded = False
+    _history_line_count = 0
+
+
+def _load_history_from_file():
+    """
+    读取历史记录文件，构建已推送链接的去重集合（每轮仅调用一次）。
+
+    文件不存在时创建空文件并返回空集合（保持原有行为）。
+
+    Returns:
+        (sent_links, line_count) 元组：sent_links 为链接 set（O(1) 查询），
+        line_count 为文件中非空行数
+
+    Raises:
+        OSError: 文件不可读时抛出（由调用方按 fail-closed 处理）
+    """
+    if not os.path.exists(HISTORY_FILE):
+        with open(HISTORY_FILE, 'w', encoding='utf-8') as f:
+            pass
+        return set(), 0
+
+    with open(HISTORY_FILE, 'r', encoding='utf-8') as f:
+        lines = [line.strip() for line in f if line.strip()]
+    return set(lines), len(lines)
+
+
+def _ensure_history_loaded():
+    """
+    确保本轮的去重缓存可用：每轮首次调用时把 history.txt 加载进内存
+    set，之后去重为 O(1) 内存查询，不再逐条重读文件。
+
+    fail-closed：读取失败时本轮保持未加载状态并返回 False，后续通知
+    全部跳过，避免把历史通知当作新通知全量重发（邮件轰炸）。
+
+    Returns:
+        True 表示去重缓存可用；False 表示本轮读取失败，应跳过该通知
+    """
+    global _history_links, _history_loaded, _history_line_count
+    if _history_links is not None:
+        return True
+    if _history_loaded:
+        # 本轮已尝试加载且失败：fail-closed，本轮不再重试
+        return False
+    _history_loaded = True
+    try:
+        links, line_count = _load_history_from_file()
+    except OSError as e:
+        print(f"[错误] 读取历史记录失败，本轮跳过该通知（fail-closed）: {e}")
+        return False
+    _history_links = links
+    _history_line_count = line_count
+    return True
+
+
+def _trim_history_file():
+    """
+    历史文件超过 HISTORY_MAX_LINES 行时只保留最近 HISTORY_KEEP_LINES 行
+    （链接按时间追加，文件尾部即最近的记录）。
+
+    裁剪只影响磁盘文件，不回缩本轮内存去重集合；读写失败仅告警。
+    """
+    global _history_line_count
+    try:
+        with open(HISTORY_FILE, 'r', encoding='utf-8') as f:
+            lines = [line for line in f if line.strip()]
+    except OSError as e:
+        print(f"[警告] 读取历史记录进行裁剪失败（本轮跳过裁剪）: {e}")
+        return
+    keep = lines[-HISTORY_KEEP_LINES:]
+    try:
+        with open(HISTORY_FILE, 'w', encoding='utf-8') as f:
+            f.writelines(keep)
+        _history_line_count = len(keep)
+        print(f"[提示] 历史记录已超过 {HISTORY_MAX_LINES} 行，"
+              f"已裁剪为最近 {HISTORY_KEEP_LINES} 行")
+    except OSError as e:
+        print(f"[警告] 裁剪历史记录失败: {e}")
+
+
+def _append_history_file(link):
+    """
+    把新链接追加到历史文件（格式不变：每行一个链接）。
+
+    若追加后行数超过 HISTORY_MAX_LINES，则在本次成功写入后裁剪为
+    最近 HISTORY_KEEP_LINES 行（每次触发只记录一次日志）。
+
+    Args:
+        link: 已成功推送的通知链接
+
+    Returns:
+        True 表示已写入历史文件；False 表示写入失败（仅告警，
+        不影响发送结果，下轮重载历史后该链接会自动重试）
+    """
+    global _history_line_count
+    try:
+        with open(HISTORY_FILE, 'a', encoding='utf-8') as f:
+            f.write(link + '\n')
+    except OSError as e:
+        print(f"[警告] 保存历史记录失败: {e}")
+        return False
+    _history_line_count += 1
+    if _history_line_count > HISTORY_MAX_LINES:
+        _trim_history_file()
+    return True
 
 
 def send_all_history():
@@ -327,15 +630,18 @@ def send_all_history():
 def check_and_notify(title, link):
     """
     检查通知是否已推送过，若未推送则进行通知并保存记录
-    
+
+    去重基于每轮加载一次的内存 set（O(1) 查询）；发送成功后同时更新
+    内存集合与历史文件。
+
     Args:
         title: 通知标题
         link: 通知链接
-    
+
     Returns:
         True表示是新通知且已成功推送（此时才写入历史记录）；False表示是
-        重复通知、非法链接、读取历史记录失败（fail-closed）、达到单轮发送
-        上限被截断，或发送失败（不写历史，留待下轮重试）
+        重复通知、非法链接、读取历史记录失败（fail-closed，本轮全部跳过）、
+        达到单轮发送上限被截断，或发送失败（不写历史，留待下轮重试）
     """
     global _round_sent_count
 
@@ -344,46 +650,36 @@ def check_and_notify(title, link):
         print(f"[警告] 链接非法，跳过该通知: {link}")
         return False
 
-    # 确保历史记录文件存在
-    if not os.path.exists(HISTORY_FILE):
-        with open(HISTORY_FILE, 'w', encoding='utf-8') as f:
-            pass
+    # 加载历史去重缓存（每轮一次；读取失败 fail-closed 跳过本轮）
+    if not _ensure_history_loaded():
+        return False
 
-    # 读取历史记录（fail-closed：读取失败时中止本轮，避免把历史当作新通知全量重发）
-    try:
-        with open(HISTORY_FILE, 'r', encoding='utf-8') as f:
-            sent_links = [line.strip() for line in f if line.strip()]
-    except IOError as e:
-        print(f"[错误] 读取历史记录失败，本轮跳过该通知（fail-closed）: {e}")
+    # 去重检查（内存 set，O(1)）
+    if link in _history_links:
         return False
-    
-    # 去重检查
-    if link in sent_links:
-        return False
-    
+
     # 单轮发送上限：达到上限后本轮不再发送，也不写历史（下轮自动重试），
     # 避免通知风暴触发邮箱频控
     if _round_sent_count >= MAX_EMAILS_PER_ROUND:
         print(f"[提示] 已达单轮发送上限（{MAX_EMAILS_PER_ROUND} 条），本轮跳过: {title}（下轮自动重试）")
         return False
-    
+
     # 获取通知正文内容
     content = get_notification_content(link)
-    
+
     # 发现新通知，发送通知；仅发送成功才写入历史（失败留待下轮重试）
     if not send_notification(title, link, content):
         return False
-    
+
     # 发送成功：计入本轮已发送数
     _round_sent_count += 1
-    
-    # 保存新链接到历史记录
-    try:
-        with open(HISTORY_FILE, 'a', encoding='utf-8') as f:
-            f.write(link + '\n')
-    except IOError as e:
-        print(f"[警告] 保存历史记录失败: {e}")
-    
+
+    # 更新内存去重集合（本轮内同链接重复出现时直接命中）
+    _history_links.add(link)
+
+    # 保存新链接到历史文件（超过上限时在本次成功写入后裁剪）
+    _append_history_file(link)
+
     return True
 
 
@@ -612,10 +908,13 @@ def main():
         _begin_round()
         
         try:
-            # 1. 获取网页内容
-            html = get_html(TARGET_URL)
-            
-            if html:
+            # 1. 获取网页内容（条件请求：服务器返回 304 时本轮跳过解析）
+            html, not_modified = fetch_list_page(TARGET_URL)
+
+            if not_modified:
+                # 服务器返回 304：列表页与上轮一致，跳过解析与去重检查
+                print("    列表页内容未变化（HTTP 304），本轮跳过解析")
+            elif html:
                 # 2. 解析并筛选通知
                 notifications = parse_and_filter(html)
                 
