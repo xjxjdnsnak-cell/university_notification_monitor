@@ -10,8 +10,21 @@
     pip install -r requirements.txt
     （等价于：pip install requests beautifulsoup4 lxml plyer）
 
-邮箱凭据建议通过环境变量提供（不要写进源码提交到 git）：
+支持的环境变量（覆盖脚本顶部的默认配置；凭据切勿写进源码提交到 git）：
     SMTP_SERVER / SMTP_PORT / SMTP_SENDER / SMTP_AUTH_CODE / SMTP_RECIPIENT
+        QQ邮箱 SMTP 配置（发件人或收件人为空视为未配置邮件功能）
+    SMTP_DISABLED=1
+        完全禁用邮件，仅桌面/控制台提醒（同时不再提示"未配置邮箱"）
+    MONITOR_KEYWORDS=词1,词2,...
+        逗号分隔的关键词列表（覆盖默认 KEYWORDS）
+    MONITOR_BASE_URL=https://example.edu.cn
+        官网域名，用于补全相对链接（覆盖默认 BASE_URL）
+    MONITOR_CHECK_INTERVAL=3600
+        检查间隔秒数（覆盖默认 CHECK_INTERVAL）
+    MONITOR_MAX_EMAILS_PER_ROUND=10
+        单轮最多发送的邮件数（覆盖默认 MAX_EMAILS_PER_ROUND）
+    HISTORY_FILE=/path/to/history.txt
+        历史记录文件路径；默认与脚本同目录的 history.txt（不再依赖运行时工作目录）
 
 作者：Li
 日期：2026
@@ -24,6 +37,7 @@ import re
 import smtplib
 import ssl
 import time
+from pathlib import Path
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from urllib.parse import urlparse
@@ -37,36 +51,6 @@ from bs4 import BeautifulSoup
 
 # 目标通知列表页网址
 TARGET_URL = "http://xcjwb.hfut.edu.cn/714/list.htm"
-
-# 关键词列表（满足任一关键词即推送）
-KEYWORDS = ['2025级', '2025-2026', '生态环境系', '2026', '报名', '四、六级', '赛']
-
-# 历史记录文件名（用于存储已推送的通知链接，实现去重）
-HISTORY_FILE = "history.txt"
-
-# 历史文件行数上限：超过 HISTORY_MAX_LINES 行时，在下一次成功写入后只保留
-# 最近 HISTORY_KEEP_LINES 行（链接按时间追加，文件尾部即最近记录），
-# 防止历史文件无界增长拖慢加载与去重（每次触发只记录一次日志）
-HISTORY_MAX_LINES = 10000
-HISTORY_KEEP_LINES = 5000
-
-# 请求头（伪装浏览器）
-HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
-    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-}
-
-# 学校官网域名（用于补全相对链接），例如 "https://xcjwb.hfut.edu.cn"
-# 注意：留空时相对链接会被跳过并给出一次性提示，请务必配置为真实域名
-BASE_URL = ""
-
-# 监控间隔时间（秒），默认1小时
-CHECK_INTERVAL = 3600
-
-# 单轮检查最多发送的邮件数（防止通知风暴触发邮箱频控/垃圾邮件判定；
-# 超出部分本轮不发送、不写历史，留待下一轮自动重试）
-MAX_EMAILS_PER_ROUND = 10
 
 
 def _env_int(name, default):
@@ -86,6 +70,91 @@ def _env_int(name, default):
         return default
 
 
+def _env_flag(name):
+    """
+    读取布尔型环境变量：取值 1/true/yes/on（不区分大小写）视为开启。
+
+    Args:
+        name: 环境变量名
+
+    Returns:
+        开启返回 True；未设置或其他取值返回 False
+    """
+    return (os.environ.get(name) or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _env_keywords(name, default):
+    """
+    读取逗号分隔的关键词环境变量（自动去除各项首尾空白与空项）。
+
+    Args:
+        name: 环境变量名
+        default: 未设置或为空白时使用的默认关键词列表
+
+    Returns:
+        关键词列表
+    """
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return list(default)
+    return [part.strip() for part in raw.split(",") if part.strip()]
+
+
+# 关键词列表（满足任一关键词即推送）；可用 MONITOR_KEYWORDS（逗号分隔）覆盖
+KEYWORDS = _env_keywords(
+    "MONITOR_KEYWORDS",
+    ['2025级', '2025-2026', '生态环境系', '2026', '报名', '四、六级', '赛'])
+
+# 脚本所在目录：历史记录等本机状态文件默认锚定在此，
+# 不再依赖运行时工作目录（从任意目录启动脚本都读写同一份历史）
+_SCRIPT_DIR = Path(__file__).resolve().parent
+
+
+def _resolve_history_file():
+    """
+    历史记录文件路径：默认与脚本同目录（history.txt）；
+    设置环境变量 HISTORY_FILE 时使用其指定的路径。
+    """
+    override = (os.environ.get("HISTORY_FILE") or "").strip()
+    if override:
+        return override
+    return str(_SCRIPT_DIR / "history.txt")
+
+
+# 历史记录文件路径（用于存储已推送的通知链接，实现去重）
+HISTORY_FILE = _resolve_history_file()
+
+# 历史文件行数上限：超过 HISTORY_MAX_LINES 行时，在下一次成功写入后只保留
+# 最近 HISTORY_KEEP_LINES 行（链接按时间追加，文件尾部即最近记录），
+# 防止历史文件无界增长拖慢加载与去重（每次触发只记录一次日志）
+HISTORY_MAX_LINES = 10000
+HISTORY_KEEP_LINES = 5000
+
+# 请求头（伪装浏览器）
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+}
+
+# 学校官网域名（用于补全相对链接），例如 "https://xcjwb.hfut.edu.cn"
+# 可用环境变量 MONITOR_BASE_URL 覆盖；
+# 注意：留空时相对链接会被跳过并给出一次性提示，请务必配置为真实域名
+BASE_URL = (os.environ.get("MONITOR_BASE_URL") or "").strip()
+
+# 监控间隔时间（秒），默认1小时；可用 MONITOR_CHECK_INTERVAL 覆盖
+CHECK_INTERVAL = _env_int("MONITOR_CHECK_INTERVAL", 3600)
+
+# 单轮检查最多发送的邮件数（防止通知风暴触发邮箱频控/垃圾邮件判定；
+# 超出部分本轮不发送、不写历史，留待下一轮自动重试）
+# 可用 MONITOR_MAX_EMAILS_PER_ROUND 覆盖
+MAX_EMAILS_PER_ROUND = _env_int("MONITOR_MAX_EMAILS_PER_ROUND", 10)
+
+# 邮件总开关：SMTP_DISABLED=1 时完全禁用邮件（仅桌面/控制台提醒），
+# 视为"有意不发送"，通知照常弹窗并按已交付记录，且不再提示未配置邮箱
+SMTP_DISABLED = _env_flag("SMTP_DISABLED")
+
+
 # QQ邮箱配置（用于发送通知邮件）
 # 安全提示：授权码属于长期有效凭据，切勿写进源码提交到 git。
 # 推荐通过环境变量提供：SMTP_SERVER / SMTP_PORT / SMTP_SENDER / SMTP_AUTH_CODE / SMTP_RECIPIENT。
@@ -99,6 +168,23 @@ EMAIL_CONFIG = {
 }
 
 
+def is_email_configured():
+    """
+    邮件功能是否已配置：发件人与收件人均非空（且发件人不是占位符）。
+
+    启动横幅与 send_email 的未配置判断共用此谓词，避免"横幅显示已启用、
+    实际发送却按未配置跳过"的口径不一致。
+
+    Returns:
+        已配置返回 True；否则 False
+    """
+    sender = EMAIL_CONFIG.get("sender", "") or ""
+    recipient = EMAIL_CONFIG.get("recipient", "") or ""
+    if not sender or not recipient:
+        return False
+    return sender != "your_qq_number@qq.com"
+
+
 # ============================================================================
 # 通用安全工具函数
 # ============================================================================
@@ -108,6 +194,12 @@ _HEADER_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 # “BASE_URL 未配置”提示是否已展示过（避免刷屏）
 _base_url_warning_shown = False
+
+# “页面结构可能不匹配”提示是否已展示过（每次运行最多一次）
+_zero_match_warning_shown = False
+
+# “站点未返回验证头”提示是否已展示过（每次运行最多一次）
+_no_validator_warning_shown = False
 
 
 def sanitize_header_value(value):
@@ -154,6 +246,27 @@ def warn_missing_base_url_once():
         _base_url_warning_shown = True
         print("[警告] 检测到相对链接，但 BASE_URL 未配置，相关通知将被跳过。")
         print("       请在脚本顶部把 BASE_URL 配置为官网域名（如 https://xcjwb.hfut.edu.cn）。")
+
+
+def _is_relative_link(link):
+    """
+    判断链接是否为不带协议与主机的相对链接（需要 BASE_URL 补全）。
+    """
+    parsed = urlparse(link)
+    return not parsed.scheme and not parsed.netloc
+
+
+def _warn_zero_match_once():
+    """
+    两种列表选择器均未匹配到任何条目时，一次性提示页面结构可能不匹配，
+    避免每轮静默地"解析到 0 条通知"让用户误以为一切正常（每次运行最多一次）。
+    """
+    global _zero_match_warning_shown
+    if _zero_match_warning_shown:
+        return
+    _zero_match_warning_shown = True
+    print("[警告] 列表页解析到 0 条通知：页面结构可能不匹配"
+          "（请检查 parse 选择器或 TARGET_URL 是否正确）")
 
 
 # ============================================================================
@@ -312,15 +425,21 @@ def _save_conditional_headers(response):
     保存列表页响应中的 ETag / Last-Modified 到 sidecar 文件，供下一轮
     携带 If-None-Match / If-Modified-Since 发起条件请求。
 
-    任何写入异常都只告警，绝不影响主流程（下轮退化为无条件全量请求）。
+    站点不返回任何验证头时，一次性提示条件请求不可用（否则 304 支持会
+    静默失效，用户无从得知为什么流量没有节省）。任何写入异常都只告警，
+    绝不影响主流程（下轮退化为无条件全量请求）。
 
     Args:
         response: 列表页的 requests.Response（或兼容）对象
     """
+    global _no_validator_warning_shown
     try:
         etag = response.headers.get("ETag", "") or ""
         last_modified = response.headers.get("Last-Modified", "") or ""
         if not etag and not last_modified:
+            if not _no_validator_warning_shown:
+                _no_validator_warning_shown = True
+                print("[提示] 站点未返回 ETag/Last-Modified，无法使用条件请求，将全量抓取")
             return
         lines = []
         if etag:
@@ -409,39 +528,86 @@ def get_notification_content(url):
 # 数据解析与筛选模块
 # ============================================================================
 
+def _legacy_list_pairs(soup):
+    """
+    旧版选择器：提取 class='articlelist1_a_title' 的锚点（部分老 CMS 列表页）。
+
+    Returns:
+        (标题, 链接) 元组列表（已剔除无标题或无链接的锚点）
+    """
+    pairs = []
+    for item in soup.find_all('a', class_='articlelist1_a_title'):
+        title = item.get_text(strip=True)
+        link = item.get('href', '')
+        if title and link:
+            pairs.append((title, link))
+    return pairs
+
+
+# 明显不是通知条目的链接前缀（分页占位、邮件链接等）
+_NON_NOTICE_LINK_PREFIXES = ('javascript:', 'mailto:')
+
+
+def _wp_article_list_pairs(raw_items):
+    """
+    真实站点（博达/Navy CMS）列表条目提取：条目锚点不带任何 class。
+
+    标题优先取 title 属性（锚点文本可能被截断为省略号），并过滤
+    javascript:/mailto: 等明显非通知链接。
+
+    Args:
+        raw_items: soup.select('table.wp_article_list_table a[href]') 的结果
+
+    Returns:
+        (标题, 链接) 元组列表
+    """
+    pairs = []
+    for item in raw_items:
+        link = (item.get('href') or '').strip()
+        if not link or link.lower().startswith(_NON_NOTICE_LINK_PREFIXES):
+            continue
+        title = (item.get('title') or '').strip() or item.get_text(strip=True)
+        if title:
+            pairs.append((title, link))
+    return pairs
+
+
 def parse_and_filter(html):
     """
     解析HTML内容，提取通知标题和链接，并进行关键词过滤
-    
+
+    兼容两种列表页结构：优先使用旧版 class 锚点选择器；一个锚点都匹配不到时，
+    回退到真实站点（博达/Navy CMS）的 wp_article_list_table 表格结构。
+
     Args:
         html: 网页HTML内容
-    
+
     Returns:
         过滤后的通知列表，每项为 (标题, 链接) 元组
     """
     soup = BeautifulSoup(html, 'lxml')
     notifications = []
-    
-    # 选择器：查找所有 class_='articlelist1_a_title' 的标签
-    items = soup.find_all('a', class_='articlelist1_a_title')
-    
-    for item in items:
-        # 获取标题
-        title = item.get_text(strip=True)
-        if not title:
-            continue
-        
-        # 获取链接
-        link = item.get('href', '')
-        if not link:
-            continue
-        
+
+    # 1. 条目选择：旧版选择器优先；未匹配到任何锚点时回退真实页面结构，
+    #    两种选择器均未命中则一次性提示页面结构可能不匹配
+    pairs = _legacy_list_pairs(soup)
+    if not pairs:
+        raw_items = soup.select('table.wp_article_list_table a[href]')
+        if not raw_items:
+            _warn_zero_match_once()
+        pairs = _wp_article_list_pairs(raw_items)
+
+    # 2. 轮级提示：页面有条目且存在相对链接、但 BASE_URL 未配置时统一提示
+    #    一次（不再在逐条跳过时提示，也避免全绝对链接页面出现无意义告警）
+    if pairs and not BASE_URL and any(_is_relative_link(link) for _t, link in pairs):
+        warn_missing_base_url_once()
+
+    for title, link in pairs:
         # 链接补全：相对链接拼接 BASE_URL 域名；
         # 带伪协议的链接（如 javascript:）不拼接，交由下方合法性校验拦截
-        parsed_link = urlparse(link)
-        if not parsed_link.scheme and not parsed_link.netloc:
+        if _is_relative_link(link):
             if not BASE_URL:
-                warn_missing_base_url_once()
+                # BASE_URL 未配置已在轮级提示过，这里直接跳过该条
                 continue
             link = BASE_URL.rstrip('/') + '/' + link.lstrip('/')
 
@@ -449,13 +615,13 @@ def parse_and_filter(html):
         if not is_safe_http_url(link):
             print(f"[警告] 跳过非法链接（仅支持 http/https）: {link}")
             continue
-        
+
         # 关键词过滤：检查标题是否包含任一关键词
         for keyword in KEYWORDS:
             if keyword in title:
                 notifications.append((title, link))
                 break
-    
+
     return notifications
 
 
@@ -468,6 +634,12 @@ _smtp_connection = None
 
 # 本轮已成功发送的邮件数（用于单轮发送上限 MAX_EMAILS_PER_ROUND）
 _round_sent_count = 0
+
+# 本轮确认为"新通知"的条数（通过去重检查的条目，含推送成功与待重试的）
+_round_new_count = 0
+
+# 本轮因未配置邮箱而仅提醒、未记录历史的条数（轮末一次性提示用）
+_unconfigured_email_skip_count = 0
 
 # 历史去重缓存（set）：每轮由 _begin_round() 复位，首轮去重检查时从
 # history.txt 一次性加载进内存（旧实现每条通知都全量重读文件并做 O(n)
@@ -483,11 +655,15 @@ _history_line_count = 0
 
 def _begin_round():
     """
-    一轮检查开始：复位本轮已发送邮件计数与历史去重缓存
-    （历史文件每轮重新加载一次，兼顾运行期间被外部修改的情形）。
+    一轮检查开始：复位本轮已发送邮件计数、新通知计数、未配置邮箱跳过
+    计数与历史去重缓存（历史文件每轮重新加载一次，兼顾运行期间被外部
+    修改的情形）。
     """
-    global _round_sent_count, _history_links, _history_loaded, _history_line_count
+    global _round_sent_count, _round_new_count, _unconfigured_email_skip_count
+    global _history_links, _history_loaded, _history_line_count
     _round_sent_count = 0
+    _round_new_count = 0
+    _unconfigured_email_skip_count = 0
     _history_links = None
     _history_loaded = False
     _history_line_count = 0
@@ -617,8 +793,10 @@ def send_all_history():
     try:
         for i, (title, link) in enumerate(notifications, 1):
             content = get_notification_content(link)
-            send_email(title, content, link)
-            print(f"  [{i}/{len(notifications)}] 已发送: {title}")
+            if send_email(title, content, link):
+                print(f"  [{i}/{len(notifications)}] 已发送: {title}")
+            else:
+                print(f"  [{i}/{len(notifications)}] 邮件未发送: {title}")
             time.sleep(0.5)  # 避免请求过快
     finally:
         # 批量发送结束：关闭复用的 SMTP 连接（异常路径也保证关闭）
@@ -643,7 +821,7 @@ def check_and_notify(title, link):
         重复通知、非法链接、读取历史记录失败（fail-closed，本轮全部跳过）、
         达到单轮发送上限被截断，或发送失败（不写历史，留待下轮重试）
     """
-    global _round_sent_count
+    global _round_sent_count, _round_new_count
 
     # URL 合法性校验：非法链接不请求详情页、也不作为去重键写入历史
     if not is_safe_http_url(link):
@@ -657,6 +835,9 @@ def check_and_notify(title, link):
     # 去重检查（内存 set，O(1)）
     if link in _history_links:
         return False
+
+    # 通过去重检查即视为本轮新发现的通知（含被上限截断/发送失败待重试的）
+    _round_new_count += 1
 
     # 单轮发送上限：达到上限后本轮不再发送，也不写历史（下轮自动重试），
     # 避免通知风暴触发邮箱频控
@@ -799,12 +980,24 @@ def send_email(title, content, link):
         link: 通知链接
 
     Returns:
-        True 表示邮件发送成功，或因未配置邮箱而按设计跳过（桌面弹窗仍会提醒）；
-        False 表示发送失败（调用方不应把该通知标记为已推送，留待下轮重试）。
+        True 表示邮件发送成功，或邮件被有意禁用（SMTP_DISABLED=1，视为已交付）；
+        False 表示未配置邮箱或发送失败（调用方不应把该通知标记为已推送，
+        留待下轮重试）。
     """
-    if not EMAIL_CONFIG["sender"] or EMAIL_CONFIG["sender"] == "your_qq_number@qq.com":
-        print("[提示] 未配置QQ邮箱，跳过邮件发送")
+    global _unconfigured_email_skip_count
+
+    if SMTP_DISABLED:
+        # 显式禁用邮件：按设计视为已交付（仅桌面/控制台提醒），
+        # 不再提示未配置邮箱
         return True
+
+    if not is_email_configured():
+        # 未配置邮箱不能假装发送成功：返回 False 让通知保持"未推送"状态
+        #（下轮自动重试），避免通知被永久标记为已发送而丢失；
+        # 用户由轮末的一次性汇总提示告知（见 _warn_unconfigured_email_round）
+        _unconfigured_email_skip_count += 1
+        print("[提示] 未配置QQ邮箱，跳过邮件发送")
+        return False
 
     msg = build_email_message(title, content, link)
 
@@ -828,45 +1021,67 @@ def send_email(title, content, link):
 def send_notification(title, link, content=None):
     """
     发送系统通知（QQ邮件 + 桌面弹窗）
-    
+
     Args:
         title: 通知标题
         link: 通知链接
         content: 通知正文内容（可选）
-    
+
     Returns:
-        True 表示邮件已成功发送（或未配置邮箱按设计跳过）；
-        False 表示邮件发送失败（调用方不应把该通知标记为已推送）。
+        True 表示邮件已成功发送（或邮件被有意禁用，SMTP_DISABLED=1）；
+        False 表示未配置邮箱或邮件发送失败（调用方不应把该通知标记为已推送）。
     """
     # 发送QQ邮件
     email_sent = send_email(title, content, link)
-    
-    # 尝试使用plyer发送系统弹窗通知
-    try:
-        from plyer import notification
-        notification.notify(
-            title="发现新通知",
-            message=f"{title}\n点击查看详情",
-            timeout=10
-        )
-        print(f"[通知] {title}")
-    except ImportError:
-        print("=" * 60)
-        print("【发现新通知】")
-        print(f"标题: {title}")
-        print(f"链接: {link}")
-        if content:
-            print(f"内容预览: {content[:200]}...")
-        print("=" * 60)
-    except Exception as e:
-        print(f"[通知] {title}")
-    
+
+    # 桌面弹窗仅在通知"已交付"（邮件发送成功，或邮件被有意禁用）时触发；
+    # 邮件未配置/发送失败时不弹窗，避免用户误以为已收到提醒
+    #（通知不写历史，留待下轮重试）
+    if email_sent or SMTP_DISABLED:
+        # 尝试使用plyer发送系统弹窗通知
+        try:
+            from plyer import notification
+            notification.notify(
+                title="发现新通知",
+                message=f"{title}\n点击查看详情",
+                timeout=10
+            )
+            print(f"[通知] {title}")
+        except ImportError:
+            print("=" * 60)
+            print("【发现新通知】")
+            print(f"标题: {title}")
+            print(f"链接: {link}")
+            if content:
+                print(f"内容预览: {content[:200]}...")
+            print("=" * 60)
+        except Exception as e:
+            print(f"[通知] {title}")
+    else:
+        print(f"[提示] 邮件未发送成功，本轮不弹窗，该通知将留待下轮重试: {title}")
+
     return email_sent
 
 
 # ============================================================================
 # 主运行逻辑
 # ============================================================================
+
+def _warn_unconfigured_email_round():
+    """
+    轮末一次性提示：本轮有通知因邮箱未配置而仅提醒、未写入历史
+    （这些通知下轮会自动重试，配置好邮箱后即恢复正常）。
+    """
+    count = _unconfigured_email_skip_count
+    if count <= 0:
+        return
+    sender = EMAIL_CONFIG.get("sender", "") or ""
+    if not sender or sender == "your_qq_number@qq.com":
+        reason = "SMTP_SENDER 为空"
+    else:
+        reason = "SMTP_RECIPIENT 未配置"
+    print(f"    [警告] 未配置邮箱（{reason}），本轮 {count} 条通知仅桌面提醒、未记录已推送")
+
 
 def main():
     """
@@ -877,10 +1092,14 @@ def main():
     print(f"监控目标: {TARGET_URL}")
     print(f"关键词: {', '.join(KEYWORDS)}")
     print(f"检查间隔: {CHECK_INTERVAL}秒 ({CHECK_INTERVAL // 60}分钟)")
-    if EMAIL_CONFIG["sender"] != "your_qq_number@qq.com":
-        print(f"邮件通知: 已启用")
+    # 与 send_email 使用同一个"已配置"谓词（is_email_configured），
+    # 避免横幅声称已启用、实际发送却按未配置跳过的自相矛盾
+    if SMTP_DISABLED:
+        print("邮件通知: 已禁用（SMTP_DISABLED=1，仅桌面/控制台提醒）")
+    elif is_email_configured():
+        print("邮件通知: 已启用")
     else:
-        print(f"邮件通知: 未配置")
+        print("邮件通知: 未配置")
     print("=" * 60)
     print("按 Ctrl+C 可停止脚本")
     print()
@@ -917,21 +1136,29 @@ def main():
             elif html:
                 # 2. 解析并筛选通知
                 notifications = parse_and_filter(html)
-                
+
                 if notifications:
-                    new_count = 0
                     for title, link in notifications:
-                        if check_and_notify(title, link):
-                            new_count += 1
-                    
+                        check_and_notify(title, link)
+
+                    # 如实汇总：新通知数/成功推送数/待重试数
+                    #（check_and_notify 返回 True 的条数 == _round_sent_count）
+                    new_count = _round_new_count
+                    pushed_count = _round_sent_count
+                    pending_count = new_count - pushed_count
                     if new_count > 0:
-                        print(f"    本次发现 {new_count} 条新通知")
+                        print(f"    本次检查发现 {new_count} 条新通知，"
+                              f"成功推送 {pushed_count} 条，"
+                              f"{pending_count} 条待下轮重试")
                     else:
                         print("    本次检查无新通知")
                 else:
                     print("    未找到匹配关键词的通知")
             else:
                 print("    获取网页内容失败")
+
+            # 轮末一次性提示：本轮有通知因未配置邮箱而未记录历史
+            _warn_unconfigured_email_round()
         finally:
             # 一轮检查结束：关闭复用的 SMTP 连接（异常路径也保证关闭）
             close_smtp_connection()
